@@ -61,17 +61,21 @@ spec:
           resources:
             {{- toYaml . | nindent 12 }}
           {{- end }}
-          {{- if .Values.persistence.enabled }}
           volumeMounts:
             - name: sqlite-data
               mountPath: {{ .Values.persistence.mountPath }}
-          {{- end }}
-      {{- if .Values.persistence.enabled }}
+            - name: tmp
+              mountPath: /tmp
       volumes:
         - name: sqlite-data
+{{- if .Values.persistence.enabled }}
           persistentVolumeClaim:
             claimName: {{ include "proj.fullname" . }}-data
-      {{- end }}
+{{- else }}
+          emptyDir: {}
+{{- end }}
+        - name: tmp
+          emptyDir: {}
       {{- with .Values.nodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}
