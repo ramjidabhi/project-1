@@ -24,13 +24,11 @@ jobs:
     outputs:
       image_repo: ${{ steps.meta.outputs.image_repo }}
       image_tag: ${{ steps.meta.outputs.image_tag }}
-
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
-
       - name: Set image metadata & runner paths
         id: meta
         shell: bash
@@ -47,102 +45,61 @@ jobs:
           echo "IMAGE_TAG=sha-${SHORT_SHA}" >> "$GITHUB_ENV"
           echo "HOST_PWD=${HOST_PWD}" >> "$GITHUB_ENV"
           mkdir -p reports
-
       - name: Set up Python 3.11
         uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-
-      - name: Install dependencies & run syntax + smoke tests
+      - name: Install dependencies, run tests & generate coverage
         shell: bash
         run: |
-          python --version
           python -m pip install --upgrade pip
-          pip install -r requirements.txt
+          pip install -r requirements.txt coverage
           python -m py_compile app.py tests/test_smoke.py
-          python -m unittest discover -s tests -v
-
+          python -m coverage run --source=app -m unittest discover -s tests -v
+          python -m coverage xml -o reports/coverage.xml
+          python -m coverage report -m
       - name: Set up Helm & lint chart
         uses: azure/setup-helm@v4
-
       - name: Lint Helm chart
         shell: bash
         run: helm lint ./proj
-
-      - name: Trivy scan (filesystem - vulns, secrets, misconfig)
+      - name: Trivy scan (filesystem)
         shell: bash
         run: |
           set -o pipefail
-          MSYS_NO_PATHCONV=1 docker run --rm \
-            -v "${HOST_PWD}:/work:ro" \
-            -v trivy-cache:/root/.cache \
-            aquasec/trivy:latest fs \
-            --scanners vuln,secret,misconfig \
-            --skip-dirs prom-grafana,.monitoring,.git,reports \
-            --severity HIGH,CRITICAL \
-            --format table /work | tee reports/trivy-fs.txt
-
-      - name: Trivy scan (Helm chart misconfigurations)
+          MSYS_NO_PATHCONV=1 docker run --rm -v "${HOST_PWD}:/work:ro" -v trivy-cache:/root/.cache aquasec/trivy:latest fs --ignorefile /work/.trivyignore --scanners vuln,secret,misconfig --skip-dirs prom-grafana,.monitoring,.git,reports,.scannerwork --severity HIGH,CRITICAL --format table /work | tee reports/trivy-fs.txt
+      - name: Trivy scan (Helm chart)
         shell: bash
         run: |
           set -o pipefail
-          MSYS_NO_PATHCONV=1 docker run --rm \
-            -v "${HOST_PWD}:/work:ro" \
-            -v trivy-cache:/root/.cache \
-            aquasec/trivy:latest config \
-            --severity HIGH,CRITICAL \
-            --format table /work/proj | tee reports/trivy-helm.txt
-
+          MSYS_NO_PATHCONV=1 docker run --rm -v "${HOST_PWD}:/work:ro" -v trivy-cache:/root/.cache aquasec/trivy:latest config --ignorefile /work/.trivyignore --severity HIGH,CRITICAL --format table /work/proj | tee reports/trivy-helm.txt
       - name: SonarQube scan & Quality Gate
         shell: bash
         env:
           SONAR_HOST_URL: ${{ secrets.SONAR_HOST_URL }}
           SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
         run: |
-          if [ -z "${SONAR_HOST_URL:-}" ] || [ -z "${SONAR_TOKEN:-}" ]; then
-            echo "[SKIP] SONAR_HOST_URL or SONAR_TOKEN not configured."
+          if [ -z "${SONAR_HOST_URL:-}" ]; then
+            echo "[SKIP] SONAR_HOST_URL not configured."
             exit 0
           fi
-          MSYS_NO_PATHCONV=1 docker run --rm \
-            --add-host=host.docker.internal:host-gateway \
-            -v "${HOST_PWD}:/usr/src:ro" \
-            -e SONAR_HOST_URL="$SONAR_HOST_URL" \
-            -e SONAR_TOKEN="$SONAR_TOKEN" \
-            sonarsource/sonar-scanner-cli:latest \
-            -Dsonar.working.directory=/tmp/.scannerwork \
-            -Dsonar.qualitygate.wait=true \
-            -Dsonar.qualitygate.timeout=180
-
+          if [ -z "${SONAR_TOKEN:-}" ]; then
+            echo "[SKIP] SONAR_TOKEN not configured."
+            exit 0
+          fi
+          SONAR_URL="${SONAR_HOST_URL%/}"
+          MSYS_NO_PATHCONV=1 docker run --rm --add-host=host.docker.internal:host-gateway -v "${HOST_PWD}:/usr/src:ro" -e SONAR_HOST_URL="$SONAR_URL" -e SONAR_TOKEN="$SONAR_TOKEN" sonarsource/sonar-scanner-cli:latest -Dsonar.userHome=/tmp/.sonar -Dsonar.working.directory=/tmp/.scannerwork -Dsonar.qualitygate.wait=true -Dsonar.qualitygate.timeout=180
       - name: Build Docker image
         shell: bash
-        run: |
-          docker build -t "${IMAGE_REPO}:${IMAGE_TAG}" -t "${IMAGE_REPO}:latest" .
-
-      - name: Trivy scan (Docker image - full report)
+        run: docker build -t "${IMAGE_REPO}:${IMAGE_TAG}" -t "${IMAGE_REPO}:latest" .
+      - name: Trivy scan (Docker image report)
         shell: bash
         run: |
           set -o pipefail
-          MSYS_NO_PATHCONV=1 docker run --rm \
-            -v /var/run/docker.sock:/var/run/docker.sock \
-            -v trivy-cache:/root/.cache \
-            aquasec/trivy:latest image \
-            --ignore-unfixed \
-            --severity HIGH,CRITICAL \
-            --format table "${IMAGE_REPO}:${IMAGE_TAG}" | tee reports/trivy-image.txt
-
-      - name: Trivy gate (fail build on fixable CRITICAL CVEs)
+          MSYS_NO_PATHCONV=1 docker run --rm -v /var/run/docker.sock:/var/run/docker.sock -v "${HOST_PWD}:/work:ro" -v trivy-cache:/root/.cache aquasec/trivy:latest image --ignorefile /work/.trivyignore --ignore-unfixed --severity HIGH,CRITICAL --format table "${IMAGE_REPO}:${IMAGE_TAG}" | tee reports/trivy-image.txt
+      - name: Trivy gate (fail on fixable CRITICAL CVEs)
         shell: bash
-        run: |
-          MSYS_NO_PATHCONV=1 docker run --rm \
-            -v /var/run/docker.sock:/var/run/docker.sock \
-            -v trivy-cache:/root/.cache \
-            aquasec/trivy:latest image \
-            --ignore-unfixed \
-            --severity CRITICAL \
-            --exit-code 1 \
-            --no-progress \
-            "${IMAGE_REPO}:${IMAGE_TAG}"
-
+        run: MSYS_NO_PATHCONV=1 docker run --rm -v /var/run/docker.sock:/var/run/docker.sock -v "${HOST_PWD}:/work:ro" -v trivy-cache:/root/.cache aquasec/trivy:latest image --ignorefile /work/.trivyignore --ignore-unfixed --severity CRITICAL --exit-code 1 --no-progress "${IMAGE_REPO}:${IMAGE_TAG}"
       - name: Upload scan reports artifact
         if: always()
         uses: actions/upload-artifact@v4
@@ -150,7 +107,6 @@ jobs:
           name: security-scan-reports
           path: reports/
           if-no-files-found: ignore
-
       - name: Log in to GHCR
         if: github.event_name != 'pull_request'
         uses: docker/login-action@v3
@@ -158,7 +114,6 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-
       - name: Push image to GHCR
         if: github.event_name != 'pull_request'
         shell: bash
@@ -171,38 +126,29 @@ jobs:
     needs: ci-test-and-scan
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && vars.ENABLE_K8S_DEPLOY == 'true'
     runs-on: [self-hosted, windows]
-
     steps:
       - name: Checkout Helm chart
         uses: actions/checkout@v4
-
-      - name: Upgrade Helm release (2 pods, ephemeral SQLite)
+      - name: Upgrade Helm release (atomic rollback, 2 pods)
         shell: powershell
         env:
           IMAGE_REPO: ${{ needs.ci-test-and-scan.outputs.image_repo }}
           IMAGE_TAG: ${{ needs.ci-test-and-scan.outputs.image_tag }}
         run: |
           $ErrorActionPreference = "Stop"
-          helm upgrade --install proj ./proj `
-            --set "image.repository=$env:IMAGE_REPO" `
-            --set "image.tag=$env:IMAGE_TAG" `
-            --set "image.pullPolicy=IfNotPresent" `
-            --set "replicaCount=2" `
-            --set "persistence.enabled=false" `
-            --wait --timeout 120s
+          helm upgrade --install proj ./proj --set "image.repository=$env:IMAGE_REPO" --set-string "image.tag=$env:IMAGE_TAG" --set "image.pullPolicy=IfNotPresent" --set "replicaCount=2" --set "persistence.enabled=false" --atomic --cleanup-on-fail --timeout 180s
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-      - name: Verify rollout & pod /api/health
+      - name: Verify rollout, /api/health & /metrics
         shell: powershell
         run: |
           $ErrorActionPreference = "Stop"
           kubectl rollout status deploy/project-1 --timeout=120s
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          kubectl get pods,svc -l app.kubernetes.io/instance=proj
-          $pods = kubectl get pods -l app.kubernetes.io/instance=proj --field-selector=status.phase=Running -o name
+          kubectl get deploy,pods,svc -l app.kubernetes.io/instance=proj
+          $pods = @((kubectl get pods -l app.kubernetes.io/instance=proj -o json | ConvertFrom-Json).items | Where-Object { -not $_.metadata.deletionTimestamp -and $_.status.phase -eq 'Running' } | ForEach-Object { "pod/$($_.metadata.name)" })
+          if ($pods.Count -lt 2) { throw "Expected 2 running pods, found $($pods.Count)" }
           foreach ($pod in $pods) {
-            if (-not $pod) { continue }
             Write-Host "--- Checking $pod ---"
-            kubectl exec $pod -- python -c "import urllib.request; print(urllib.request.urlopen('http://127.0.0.1:8000/api/health').read().decode())"
+            kubectl exec $pod -- python -c "import urllib.request; h=urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=5).read().decode(); m=urllib.request.urlopen('http://127.0.0.1:8000/metrics', timeout=5).read().decode(); assert 'app_http_requests_total' in m; print('HEALTH:', h, '| METRICS: OK')"
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
