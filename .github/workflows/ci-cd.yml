@@ -17,7 +17,7 @@ concurrency:
 jobs:
   ci-test-and-scan:
     name: Test, SonarQube, Trivy & Build
-    runs-on: ${{ (github.event_name != 'pull_request' && vars.RUNNER_LABEL) || 'ubuntu-latest' }}
+    runs-on: ${{ github.event_name == 'pull_request' && 'ubuntu-latest' || 'self-hosted' }}
     permissions:
       contents: read
       packages: write
@@ -45,6 +45,7 @@ jobs:
           echo "IMAGE_TAG=sha-${SHORT_SHA}" >> "$GITHUB_ENV"
           echo "HOST_PWD=${HOST_PWD}" >> "$GITHUB_ENV"
           mkdir -p reports
+          echo "Runner: ${RUNNER_NAME} (${RUNNER_OS})"
       - name: Set up Python 3.11
         uses: actions/setup-python@v5
         with:
@@ -124,7 +125,7 @@ jobs:
   deploy-k8s:
     name: Deploy to Local Kubernetes (Helm)
     needs: ci-test-and-scan
-    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && vars.ENABLE_K8S_DEPLOY == 'true'
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
     runs-on: [self-hosted, windows]
     steps:
       - name: Checkout Helm chart
