@@ -1,0 +1,190 @@
+name: CI/CD - SonarQube, Trivy, GHCR & Helm
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  ci-test-and-scan:
+    name: Test, SonarQube, Trivy & Build
+    runs-on: ${{ vars.RUNNER_LABEL || 'ubuntu-latest' }}
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      image_repo: ${{ steps.meta.outputs.image_repo }}
+      image_tag: ${{ steps.meta.outputs.image_tag }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set image metadata
+        id: meta
+        shell: bash
+        run: |
+          IMAGE_REPO="ghcr.io/${GITHUB_REPOSITORY,,}"
+          SHORT_SHA="${GITHUB_SHA::7}"
+          echo "image_repo=${IMAGE_REPO}" >> "$GITHUB_OUTPUT"
+          echo "image_tag=sha-${SHORT_SHA}" >> "$GITHUB_OUTPUT"
+          echo "IMAGE_REPO=${IMAGE_REPO}" >> "$GITHUB_ENV"
+          echo "IMAGE_TAG=sha-${SHORT_SHA}" >> "$GITHUB_ENV"
+          mkdir -p reports
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies & run syntax + smoke tests
+        shell: bash
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          python -m py_compile app.py tests/test_smoke.py
+          python -m unittest discover -s tests -v
+
+      - name: Set up Helm & lint chart
+        uses: azure/setup-helm@v4
+
+      - name: Lint Helm chart
+        shell: bash
+        run: helm lint ./proj
+
+      - name: Trivy scan (filesystem - vulns, secrets, misconfig)
+        shell: bash
+        run: |
+          docker run --rm \
+            -v "$PWD:/work:ro" \
+            -v trivy-cache:/root/.cache \
+            aquasec/trivy:latest fs \
+            --scanners vuln,secret,misconfig \
+            --skip-dirs prom-grafana,.monitoring,.git,reports \
+            --severity HIGH,CRITICAL \
+            --format table /work > reports/trivy-fs.txt
+          cat reports/trivy-fs.txt
+
+      - name: Trivy scan (Helm chart misconfigurations)
+        shell: bash
+        run: |
+          docker run --rm \
+            -v "$PWD:/work:ro" \
+            -v trivy-cache:/root/.cache \
+            aquasec/trivy:latest config \
+            --severity HIGH,CRITICAL \
+            --format table /work/proj > reports/trivy-helm.txt
+          cat reports/trivy-helm.txt
+
+      - name: SonarQube scan & Quality Gate
+        shell: bash
+        env:
+          SONAR_HOST_URL: ${{ secrets.SONAR_HOST_URL }}
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+        run: |
+          if [ -z "${SONAR_HOST_URL:-}" ] || [ -z "${SONAR_TOKEN:-}" ]; then
+            echo "[SKIP] SONAR_HOST_URL or SONAR_TOKEN not configured."
+            exit 0
+          fi
+          docker run --rm \
+            --network host \
+            -v "$PWD:/usr/src:ro" \
+            -e SONAR_HOST_URL="$SONAR_HOST_URL" \
+            -e SONAR_TOKEN="$SONAR_TOKEN" \
+            sonarsource/sonar-scanner-cli:latest \
+            -Dsonar.working.directory=/tmp/.scannerwork \
+            -Dsonar.qualitygate.wait=true \
+            -Dsonar.qualitygate.timeout=180
+
+      - name: Build Docker image
+        shell: bash
+        run: |
+          docker build -t "${IMAGE_REPO}:${IMAGE_TAG}" -t "${IMAGE_REPO}:latest" .
+
+      - name: Trivy scan (Docker image - full report)
+        shell: bash
+        run: |
+          docker run --rm \
+            -v /var/run/docker.sock:/var/run/docker.sock \
+            -v trivy-cache:/root/.cache \
+            aquasec/trivy:latest image \
+            --ignore-unfixed \
+            --severity HIGH,CRITICAL \
+            --format table "${IMAGE_REPO}:${IMAGE_TAG}" > reports/trivy-image.txt
+          cat reports/trivy-image.txt
+
+      - name: Trivy gate (fail build on fixable CRITICAL CVEs)
+        shell: bash
+        run: |
+          docker run --rm \
+            -v /var/run/docker.sock:/var/run/docker.sock \
+            -v trivy-cache:/root/.cache \
+            aquasec/trivy:latest image \
+            --ignore-unfixed \
+            --severity CRITICAL \
+            --exit-code 1 \
+            --no-progress \
+            "${IMAGE_REPO}:${IMAGE_TAG}"
+
+      - name: Upload scan reports artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: security-scan-reports
+          path: reports/
+          if-no-files-found: ignore
+
+      - name: Push image to GHCR
+        if: github.event_name != 'pull_request'
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          echo "$GITHUB_TOKEN" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          docker push "${IMAGE_REPO}:${IMAGE_TAG}"
+          docker push "${IMAGE_REPO}:latest"
+
+  deploy-k8s:
+    name: Deploy to Local Kubernetes (Helm)
+    needs: ci-test-and-scan
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.ENABLE_K8S_DEPLOY == 'true'
+    runs-on: [self-hosted, linux]
+
+    steps:
+      - name: Checkout Helm chart
+        uses: actions/checkout@v4
+
+      - name: Upgrade Helm release (2 pods, ephemeral SQLite)
+        shell: bash
+        env:
+          IMAGE_REPO: ${{ needs.ci-test-and-scan.outputs.image_repo }}
+          IMAGE_TAG: ${{ needs.ci-test-and-scan.outputs.image_tag }}
+        run: |
+          helm upgrade --install proj ./proj \
+            --set image.repository="${IMAGE_REPO}" \
+            --set image.tag="${IMAGE_TAG}" \
+            --set image.pullPolicy=IfNotPresent \
+            --set replicaCount=2 \
+            --set persistence.enabled=false \
+            --wait --timeout 120s
+
+      - name: Verify rollout & pod /api/health
+        shell: bash
+        run: |
+          kubectl rollout status deploy/project-1 --timeout=120s
+          kubectl get pods,svc -l app.kubernetes.io/instance=proj
+          for pod in $(kubectl get pods -l app.kubernetes.io/instance=proj --field-selector=status.phase=Running -o name); do
+            echo "--- Checking $pod ---"
+            kubectl exec "$pod" -- python -c "import urllib.request; print(urllib.request.urlopen('http://127.0.0.1:8000/api/health').read().decode())"
+          done

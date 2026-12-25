@@ -1,0 +1,13 @@
+.env
+*.db
+*.db-wal
+*.db-shm
+*.bak
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.scannerwork/
+.monitoring/
+prom-grafana/
+reports/
+.vscode/
