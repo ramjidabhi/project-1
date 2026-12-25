@@ -98,7 +98,7 @@ jobs:
             exit 0
           fi
           docker run --rm \
-            --network host \
+            --add-host=host.docker.internal:host-gateway \
             -v "$PWD:/usr/src:ro" \
             -e SONAR_HOST_URL="$SONAR_HOST_URL" \
             -e SONAR_TOKEN="$SONAR_TOKEN" \
