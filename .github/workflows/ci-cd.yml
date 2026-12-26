@@ -15,9 +15,29 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  pr-checks:
+    name: PR Tests & Helm Lint
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Run Python tests
+        run: |
+          pip install -r requirements.txt
+          python -m py_compile app.py tests/test_smoke.py
+          python -m unittest discover -s tests -v
+      - uses: azure/setup-helm@v4
+      - run: helm lint ./proj
+
   ci-test-and-scan:
     name: Test, SonarQube, Trivy & Build
-    runs-on: ${{ github.event_name == 'pull_request' && 'ubuntu-latest' || 'self-hosted' }}
+    if: github.event_name != 'pull_request'
+    runs-on: [self-hosted, windows]
+    timeout-minutes: 12
     permissions:
       contents: read
       packages: write
@@ -29,78 +49,100 @@ jobs:
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - name: Set image metadata & runner paths
+
+      - name: Set image metadata
         id: meta
-        shell: bash
+        shell: powershell
         run: |
-          IMAGE_REPO="ghcr.io/$(echo "$GITHUB_REPOSITORY" | tr '[:upper:]' '[:lower:]')"
-          SHORT_SHA="${GITHUB_SHA::7}"
-          case "$(uname -s)" in
-            MINGW*|MSYS*|CYGWIN*) HOST_PWD="$(cygpath -w "$PWD")" ;;
-            *) HOST_PWD="$PWD" ;;
-          esac
-          echo "image_repo=${IMAGE_REPO}" >> "$GITHUB_OUTPUT"
-          echo "image_tag=sha-${SHORT_SHA}" >> "$GITHUB_OUTPUT"
-          echo "IMAGE_REPO=${IMAGE_REPO}" >> "$GITHUB_ENV"
-          echo "IMAGE_TAG=sha-${SHORT_SHA}" >> "$GITHUB_ENV"
-          echo "HOST_PWD=${HOST_PWD}" >> "$GITHUB_ENV"
-          mkdir -p reports
-          echo "Runner: ${RUNNER_NAME} (${RUNNER_OS})"
-      - name: Set up Python 3.11
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.11"
-      - name: Install dependencies, run tests & generate coverage
-        shell: bash
+          $ErrorActionPreference = "Stop"
+          $repo = "ghcr.io/" + $env:GITHUB_REPOSITORY.ToLower()
+          $tag  = "sha-" + $env:GITHUB_SHA.Substring(0, 7)
+          $utf8 = New-Object System.Text.UTF8Encoding($false)
+          [System.IO.File]::AppendAllText($env:GITHUB_OUTPUT, "image_repo=$repo`nimage_tag=$tag`n", $utf8)
+          [System.IO.File]::AppendAllText($env:GITHUB_ENV, "IMAGE_REPO=$repo`nIMAGE_TAG=$tag`n", $utf8)
+          New-Item -ItemType Directory -Path reports -Force | Out-Null
+          Write-Host "Runner: $env:RUNNER_NAME ($env:RUNNER_OS) | Image: ${repo}:${tag}"
+
+      - name: Install deps, run tests & coverage
+        shell: powershell
         run: |
-          python -m pip install --upgrade pip
-          pip install -r requirements.txt coverage
-          python -m py_compile app.py tests/test_smoke.py
-          python -m coverage run --source=app -m unittest discover -s tests -v
-          python -m coverage xml -o reports/coverage.xml
-          python -m coverage report -m
-      - name: Set up Helm & lint chart
-        uses: azure/setup-helm@v4
+          $ErrorActionPreference = "Stop"
+          $venv = Join-Path $env:RUNNER_TEMP "ci-venv"
+          if (-not (Test-Path "$venv\Scripts\python.exe")) { python -m venv $venv }
+          $py = "$venv\Scripts\python.exe"
+          & $py -m pip install --quiet --upgrade pip
+          & $py -m pip install --quiet -r requirements.txt coverage
+          & $py -m py_compile app.py tests/test_smoke.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $py -m coverage run --source=app -m unittest discover -s tests -v
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $py -m coverage xml -o reports/coverage.xml
+          & $py -c "import re, pathlib; p=pathlib.Path('reports/coverage.xml'); s=re.sub(r'<source>.*?</source>','<source>/usr/src</source>',p.read_text(encoding='utf-8'),flags=re.S).replace(chr(92),'/'); p.write_text(s,encoding='utf-8')"
+          & $py -m coverage report -m
+
       - name: Lint Helm chart
-        shell: bash
-        run: helm lint ./proj
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "Stop"
+          helm lint ./proj
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       - name: Trivy scan (filesystem)
-        shell: bash
+        shell: powershell
         run: |
-          set -o pipefail
-          MSYS_NO_PATHCONV=1 docker run --rm -v "${HOST_PWD}:/work:ro" -v trivy-cache:/root/.cache aquasec/trivy:latest fs --ignorefile /work/.trivyignore --scanners vuln,secret,misconfig --skip-dirs prom-grafana,.monitoring,.git,reports,.scannerwork --severity HIGH,CRITICAL --format table /work | tee reports/trivy-fs.txt
+          $ErrorActionPreference = "Stop"
+          docker run --rm -v "${PWD}:/work:ro" -v "${PWD}\reports:/reports" -v trivy-cache:/root/.cache aquasec/trivy:latest fs --ignorefile /work/.trivyignore --scanners vuln,secret,misconfig --skip-dirs prom-grafana,.monitoring,.git,reports,.scannerwork --severity HIGH,CRITICAL --format table --output /reports/trivy-fs.txt /work
+          $code = $LASTEXITCODE
+          Get-Content reports\trivy-fs.txt -ErrorAction SilentlyContinue
+          if ($code -ne 0) { exit $code }
+
       - name: Trivy scan (Helm chart)
-        shell: bash
+        shell: powershell
         run: |
-          set -o pipefail
-          MSYS_NO_PATHCONV=1 docker run --rm -v "${HOST_PWD}:/work:ro" -v trivy-cache:/root/.cache aquasec/trivy:latest config --ignorefile /work/.trivyignore --severity HIGH,CRITICAL --format table /work/proj | tee reports/trivy-helm.txt
+          $ErrorActionPreference = "Stop"
+          docker run --rm -v "${PWD}:/work:ro" -v "${PWD}\reports:/reports" -v trivy-cache:/root/.cache aquasec/trivy:latest config --ignorefile /work/.trivyignore --severity HIGH,CRITICAL --format table --output /reports/trivy-helm.txt /work/proj
+          $code = $LASTEXITCODE
+          Get-Content reports\trivy-helm.txt -ErrorAction SilentlyContinue
+          if ($code -ne 0) { exit $code }
+
       - name: SonarQube scan & Quality Gate
-        shell: bash
+        shell: powershell
         env:
           SONAR_HOST_URL: ${{ secrets.SONAR_HOST_URL }}
           SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
         run: |
-          if [ -z "${SONAR_HOST_URL:-}" ]; then
-            echo "[SKIP] SONAR_HOST_URL not configured."
+          $ErrorActionPreference = "Stop"
+          if (-not $env:SONAR_HOST_URL -or -not $env:SONAR_TOKEN) {
+            Write-Host "[SKIP] SONAR_HOST_URL or SONAR_TOKEN not configured."
             exit 0
-          fi
-          if [ -z "${SONAR_TOKEN:-}" ]; then
-            echo "[SKIP] SONAR_TOKEN not configured."
-            exit 0
-          fi
-          SONAR_URL="${SONAR_HOST_URL%/}"
-          MSYS_NO_PATHCONV=1 docker run --rm --add-host=host.docker.internal:host-gateway -v "${HOST_PWD}:/usr/src:ro" -e SONAR_HOST_URL="$SONAR_URL" -e SONAR_TOKEN="$SONAR_TOKEN" sonarsource/sonar-scanner-cli:latest -Dsonar.userHome=/tmp/.sonar -Dsonar.working.directory=/tmp/.scannerwork -Dsonar.qualitygate.wait=true -Dsonar.qualitygate.timeout=180
+          }
+          $url = $env:SONAR_HOST_URL.TrimEnd('/')
+          docker run --rm --add-host=host.docker.internal:host-gateway -v "${PWD}:/usr/src:ro" -e SONAR_HOST_URL="$url" -e SONAR_TOKEN="$env:SONAR_TOKEN" sonarsource/sonar-scanner-cli:latest -Dsonar.userHome=/tmp/.sonar -Dsonar.working.directory=/tmp/.scannerwork -Dsonar.qualitygate.wait=true -Dsonar.qualitygate.timeout=180
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       - name: Build Docker image
-        shell: bash
-        run: docker build -t "${IMAGE_REPO}:${IMAGE_TAG}" -t "${IMAGE_REPO}:latest" .
-      - name: Trivy scan (Docker image report)
-        shell: bash
+        shell: powershell
         run: |
-          set -o pipefail
-          MSYS_NO_PATHCONV=1 docker run --rm -v /var/run/docker.sock:/var/run/docker.sock -v "${HOST_PWD}:/work:ro" -v trivy-cache:/root/.cache aquasec/trivy:latest image --ignorefile /work/.trivyignore --ignore-unfixed --severity HIGH,CRITICAL --format table "${IMAGE_REPO}:${IMAGE_TAG}" | tee reports/trivy-image.txt
+          $ErrorActionPreference = "Stop"
+          docker build -t "${env:IMAGE_REPO}:${env:IMAGE_TAG}" -t "${env:IMAGE_REPO}:latest" .
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Trivy scan (Docker image report)
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "Stop"
+          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock -v "${PWD}:/work:ro" -v "${PWD}\reports:/reports" -v trivy-cache:/root/.cache aquasec/trivy:latest image --ignorefile /work/.trivyignore --ignore-unfixed --severity HIGH,CRITICAL --format table --output /reports/trivy-image.txt "${env:IMAGE_REPO}:${env:IMAGE_TAG}"
+          $code = $LASTEXITCODE
+          Get-Content reports\trivy-image.txt -ErrorAction SilentlyContinue
+          if ($code -ne 0) { exit $code }
+
       - name: Trivy gate (fail on fixable CRITICAL CVEs)
-        shell: bash
-        run: MSYS_NO_PATHCONV=1 docker run --rm -v /var/run/docker.sock:/var/run/docker.sock -v "${HOST_PWD}:/work:ro" -v trivy-cache:/root/.cache aquasec/trivy:latest image --ignorefile /work/.trivyignore --ignore-unfixed --severity CRITICAL --exit-code 1 --no-progress "${IMAGE_REPO}:${IMAGE_TAG}"
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "Stop"
+          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock -v "${PWD}:/work:ro" -v trivy-cache:/root/.cache aquasec/trivy:latest image --ignorefile /work/.trivyignore --ignore-unfixed --severity CRITICAL --exit-code 1 --no-progress "${env:IMAGE_REPO}:${env:IMAGE_TAG}"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       - name: Upload scan reports artifact
         if: always()
         uses: actions/upload-artifact@v4
@@ -108,28 +150,33 @@ jobs:
           name: security-scan-reports
           path: reports/
           if-no-files-found: ignore
-      - name: Log in to GHCR
-        if: github.event_name != 'pull_request'
-        uses: docker/login-action@v3
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Push image to GHCR
-        if: github.event_name != 'pull_request'
-        shell: bash
+
+      - name: Login & push image to GHCR
+        shell: powershell
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          docker push "${IMAGE_REPO}:${IMAGE_TAG}"
-          docker push "${IMAGE_REPO}:latest"
+          $ErrorActionPreference = "Stop"
+          try {
+            $env:GHCR_TOKEN | docker login ghcr.io -u $env:GITHUB_ACTOR --password-stdin
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            docker push "${env:IMAGE_REPO}:${env:IMAGE_TAG}"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            docker push "${env:IMAGE_REPO}:latest"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally {
+            $ErrorActionPreference = "Continue"
+            docker logout ghcr.io | Out-Null
+          }
 
   deploy-k8s:
     name: Deploy to Local Kubernetes (Helm)
     needs: ci-test-and-scan
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
     runs-on: [self-hosted, windows]
+    timeout-minutes: 8
     steps:
-      - name: Checkout Helm chart
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
       - name: Upgrade Helm release (atomic rollback, 2 pods)
         shell: powershell
         env:
