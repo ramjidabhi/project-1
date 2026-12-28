@@ -31,7 +31,10 @@ jobs:
           python -m py_compile app.py tests/test_smoke.py
           python -m unittest discover -s tests -v
       - uses: azure/setup-helm@v4
-      - run: helm lint ./proj
+      - name: Lint & render Helm chart
+        run: |
+          helm lint ./proj
+          helm template proj ./proj > /dev/null
 
   ci-test-and-scan:
     name: Test, SonarQube, Trivy & Build
@@ -70,11 +73,13 @@ jobs:
           docker run --rm -v "${PWD}:/usr/src" -v pip-cache:/root/.cache/pip -e COVERAGE_FILE=/tmp/.coverage -w /usr/src python:3.11-slim sh -e -c "python --version && pip install --quiet --upgrade pip && pip install --quiet -r requirements.txt coverage && python -m py_compile app.py tests/test_smoke.py && python -m coverage run --source=app -m unittest discover -s tests -v && python -m coverage xml -o reports/coverage.xml && python -m coverage report -m"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Lint Helm chart
+      - name: Lint & render Helm chart
         shell: powershell
         run: |
           $ErrorActionPreference = "Stop"
           helm lint ./proj
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          helm template proj ./proj | Out-Null
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Trivy scan (filesystem)
@@ -148,7 +153,7 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
           try {
-            $env:GHCR_TOKEN | docker login ghcr.io -u $env:GITHUB_ACTOR --password-stdin
+            $env:GHCR_TOKEN.Trim() | docker login ghcr.io -u $env:GITHUB_ACTOR --password-stdin
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             docker push "${env:IMAGE_REPO}:${env:IMAGE_TAG}"
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -189,7 +194,6 @@ jobs:
             Write-Host "--- Checking $pod ---"
             kubectl exec $pod -- python -c "import urllib.request; print('HEALTH:', urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=5).read().decode())"
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            kubectl exec $pod -- python -c "import urllib.request; print('METRICS bytes:', len(urllib.request.urlopen('http://127.0.0.1:8000/metrics', timeout=5).read()))"
-            if ($LASTEXITCODE -ne 0) { Write-Host "[WARN] /metrics check returned exit $LASTEXITCODE" }
+            kubectl exec $pod -- python -c "import urllib.request; body = urllib.request.urlopen('http://127.0.0.1:8000/metrics', timeout=5).read().decode(); assert 'app_http_requests_total' in body, 'missing app_http_requests_total metric'; print('METRICS bytes:', len(body))"
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }

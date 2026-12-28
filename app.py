@@ -112,6 +112,7 @@ def get_conn() -> sqlite3.Connection:
 
 
 def init_db() -> None:
+    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
     is_new = not DB_PATH.exists()
     with get_conn() as conn:
         conn.executescript(
@@ -335,7 +336,7 @@ class AppHandler(BaseHTTPRequestHandler):
             self.send_json(
                 {
                     "today": today.isoformat(),
-                    "today_label": today.strftime("%A, %b %-d"),
+                    "today_label": f"{today.strftime('%A, %b')} {today.day}",
                     "tasks": tasks,
                     "habits": habits,
                 }
