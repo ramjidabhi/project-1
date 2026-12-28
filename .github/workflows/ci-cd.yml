@@ -111,8 +111,10 @@ jobs:
             Write-Host "[SKIP] SONAR_HOST_URL or SONAR_TOKEN not configured."
             exit 0
           }
-          $url = $env:SONAR_HOST_URL.TrimEnd('/')
-          docker run --rm --add-host=host.docker.internal:host-gateway -v "${PWD}:/usr/src:ro" -e SONAR_HOST_URL="$url" -e SONAR_TOKEN="$env:SONAR_TOKEN" sonarsource/sonar-scanner-cli:latest "-Dsonar.userHome=/tmp/.sonar" "-Dsonar.working.directory=/tmp/.scannerwork" "-Dsonar.qualitygate.wait=true" "-Dsonar.qualitygate.timeout=180"
+          $url = $env:SONAR_HOST_URL.Trim().TrimEnd('/')
+          # Inside a Docker container, localhost/127.0.0.1 points to the container itself.
+          $url = $url -replace '^(https?://)(localhost|127\.0\.0\.1)(?=[/:]|$)', '$1host.docker.internal'
+          docker run --rm --add-host=host.docker.internal:host-gateway -v "${PWD}:/usr/src:ro" -e SONAR_HOST_URL="$url" -e SONAR_TOKEN="$($env:SONAR_TOKEN.Trim())" sonarsource/sonar-scanner-cli:latest "-Dsonar.userHome=/tmp/.sonar" "-Dsonar.working.directory=/tmp/.scannerwork" "-Dsonar.qualitygate.wait=true" "-Dsonar.qualitygate.timeout=180"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Build Docker image
