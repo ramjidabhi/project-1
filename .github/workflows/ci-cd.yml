@@ -155,26 +155,30 @@ jobs:
           HAS_GHCR_PAT: ${{ secrets.GHCR_TOKEN != '' }}
         run: |
           $ErrorActionPreference = "Stop"
-          $tmpDockerCfg = Join-Path $env:RUNNER_TEMP ("docker-ghcr-" + [guid]::NewGuid().ToString("N"))
-          New-Item -ItemType Directory -Path $tmpDockerCfg -Force | Out-Null
-          Set-Content -Path (Join-Path $tmpDockerCfg "config.json") -Value "{}" -Encoding Ascii -NoNewline
-          $origDockerCfg = $env:DOCKER_CONFIG
-          $env:DOCKER_CONFIG = $tmpDockerCfg
+          $token = $env:GHCR_TOKEN.Trim()
+          $actor = $env:GITHUB_ACTOR.Trim()
+          if (-not $token) { throw "GHCR_TOKEN is empty." }
+          Write-Host "GHCR auth: actor=$actor | using GHCR_TOKEN secret=$($env:HAS_GHCR_PAT) | token length=$($token.Length) | DOCKER_CONFIG='$env:DOCKER_CONFIG'"
           try {
-            $token = $env:GHCR_TOKEN.Trim()
-            $actor = $env:GITHUB_ACTOR.Trim()
-            if (-not $token) { throw "GHCR_TOKEN is empty." }
-            Write-Host "GHCR auth: actor=$actor | using GHCR_TOKEN secret=$($env:HAS_GHCR_PAT) | token length=$($token.Length)"
+            $pair = "${actor}:${token}"
+            $b64 = [Convert]::ToBase64String([Text.Encoding]::ASCII.GetBytes($pair))
+            $repoPath = $env:GITHUB_REPOSITORY.ToLower()
+            $tokRes = Invoke-WebRequest -Uri "https://ghcr.io/token?service=ghcr.io&scope=repository:${repoPath}:pull,push" -Headers @{ Authorization = "Basic $b64" } -UseBasicParsing -ErrorAction Stop
+            Write-Host "GHCR /token check: HTTP $($tokRes.StatusCode) OK"
+          } catch {
+            $status = try { $_.Exception.Response.StatusCode.value__ } catch { "unknown" }
+            $body = ""
+            try {
+              $sr = New-Object System.IO.StreamReader($_.Exception.Response.GetResponseStream())
+              $body = $sr.ReadToEnd()
+              $sr.Close()
+            } catch {}
+            Write-Host "GHCR /token check FAILED: HTTP $status | $body | $($_.Exception.Message)"
+            throw
+          }
+          try {
             $token | docker login ghcr.io -u $actor --password-stdin
-            if ($LASTEXITCODE -ne 0) {
-              if ($env:HAS_GHCR_PAT -ne "true") {
-                Write-Host "ERROR: Repository secret GHCR_TOKEN was NOT found, so the job fell back to GITHUB_TOKEN which ghcr.io rejected."
-                Write-Host "Fix: Add repository secret GHCR_TOKEN (classic PAT with write:packages) under Settings -> Secrets and variables -> Actions."
-              } else {
-                Write-Host "ERROR: GHCR_TOKEN secret was rejected by ghcr.io. Verify the secret holds the latest working PAT with write:packages."
-              }
-              exit $LASTEXITCODE
-            }
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             docker push "${env:IMAGE_REPO}:${env:IMAGE_TAG}"
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             docker push "${env:IMAGE_REPO}:latest"
@@ -182,8 +186,6 @@ jobs:
           } finally {
             $ErrorActionPreference = "Continue"
             docker logout ghcr.io | Out-Null
-            $env:DOCKER_CONFIG = $origDockerCfg
-            Remove-Item -Path $tmpDockerCfg -Recurse -Force -ErrorAction SilentlyContinue
           }
 
   deploy-k8s:
