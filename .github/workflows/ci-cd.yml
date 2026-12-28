@@ -158,10 +158,10 @@ jobs:
           $token = $env:GHCR_TOKEN.Trim()
           $actor = $env:GITHUB_ACTOR.Trim()
           if (-not $token) { throw "GHCR_TOKEN is empty." }
-          Write-Host "GHCR auth: actor=$actor | using GHCR_TOKEN secret=$($env:HAS_GHCR_PAT) | token length=$($token.Length) | DOCKER_CONFIG='$env:DOCKER_CONFIG'"
+          $pair = "${actor}:${token}"
+          $b64 = [Convert]::ToBase64String([Text.Encoding]::ASCII.GetBytes($pair))
+          Write-Host "GHCR auth: actor=$actor | using GHCR_TOKEN secret=$($env:HAS_GHCR_PAT) | token length=$($token.Length)"
           try {
-            $pair = "${actor}:${token}"
-            $b64 = [Convert]::ToBase64String([Text.Encoding]::ASCII.GetBytes($pair))
             $repoPath = $env:GITHUB_REPOSITORY.ToLower()
             $tokRes = Invoke-WebRequest -Uri "https://ghcr.io/token?service=ghcr.io&scope=repository:${repoPath}:pull,push" -Headers @{ Authorization = "Basic $b64" } -UseBasicParsing -ErrorAction Stop
             Write-Host "GHCR /token check: HTTP $($tokRes.StatusCode) OK"
@@ -176,16 +176,27 @@ jobs:
             Write-Host "GHCR /token check FAILED: HTTP $status | $body | $($_.Exception.Message)"
             throw
           }
+          $tmpDockerCfg = Join-Path $env:RUNNER_TEMP ("docker-ghcr-" + [guid]::NewGuid().ToString("N"))
+          New-Item -ItemType Directory -Path $tmpDockerCfg -Force | Out-Null
+          $origDockerCfg = $env:DOCKER_CONFIG
           try {
-            $token | docker login ghcr.io -u $actor --password-stdin
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $cfg = @{
+              auths = @{
+                "ghcr.io" = @{
+                  auth = $b64
+                }
+              }
+            } | ConvertTo-Json -Depth 4
+            [System.IO.File]::WriteAllText((Join-Path $tmpDockerCfg "config.json"), $cfg, (New-Object System.Text.UTF8Encoding($false)))
+            $env:DOCKER_CONFIG = $tmpDockerCfg
             docker push "${env:IMAGE_REPO}:${env:IMAGE_TAG}"
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             docker push "${env:IMAGE_REPO}:latest"
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           } finally {
             $ErrorActionPreference = "Continue"
-            docker logout ghcr.io | Out-Null
+            $env:DOCKER_CONFIG = $origDockerCfg
+            Remove-Item -Path $tmpDockerCfg -Recurse -Force -ErrorAction SilentlyContinue
           }
 
   deploy-k8s:
