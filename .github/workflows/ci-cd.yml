@@ -155,8 +155,25 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
           try {
-            $env:GHCR_TOKEN.Trim() | docker login ghcr.io -u $env:GITHUB_ACTOR --password-stdin
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $token = $env:GHCR_TOKEN.Trim()
+            $actor = $env:GITHUB_ACTOR.Trim()
+            if (-not $token) { throw "GHCR_TOKEN is empty." }
+            $psi = New-Object System.Diagnostics.ProcessStartInfo
+            $psi.FileName = "docker"
+            $psi.Arguments = "login ghcr.io -u $actor --password-stdin"
+            $psi.RedirectStandardInput = $true
+            $psi.RedirectStandardOutput = $true
+            $psi.RedirectStandardError = $true
+            $psi.UseShellExecute = $false
+            $proc = [System.Diagnostics.Process]::Start($psi)
+            $proc.StandardInput.Write($token)
+            $proc.StandardInput.Close()
+            $stdout = $proc.StandardOutput.ReadToEnd()
+            $stderr = $proc.StandardError.ReadToEnd()
+            $proc.WaitForExit()
+            if ($stdout) { Write-Host $stdout }
+            if ($stderr) { Write-Host $stderr }
+            if ($proc.ExitCode -ne 0) { exit $proc.ExitCode }
             docker push "${env:IMAGE_REPO}:${env:IMAGE_TAG}"
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             docker push "${env:IMAGE_REPO}:latest"
