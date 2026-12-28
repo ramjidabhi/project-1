@@ -152,34 +152,28 @@ jobs:
         shell: powershell
         env:
           GHCR_TOKEN: ${{ secrets.GHCR_TOKEN || secrets.GITHUB_TOKEN }}
+          HAS_GHCR_PAT: ${{ secrets.GHCR_TOKEN != '' }}
         run: |
           $ErrorActionPreference = "Stop"
           $tmpDockerCfg = Join-Path $env:RUNNER_TEMP ("docker-ghcr-" + [guid]::NewGuid().ToString("N"))
           New-Item -ItemType Directory -Path $tmpDockerCfg -Force | Out-Null
+          Set-Content -Path (Join-Path $tmpDockerCfg "config.json") -Value "{}" -Encoding Ascii -NoNewline
           $origDockerCfg = $env:DOCKER_CONFIG
           $env:DOCKER_CONFIG = $tmpDockerCfg
           try {
             $token = $env:GHCR_TOKEN.Trim()
             $actor = $env:GITHUB_ACTOR.Trim()
             if (-not $token) { throw "GHCR_TOKEN is empty." }
-            $psi = New-Object System.Diagnostics.ProcessStartInfo
-            $psi.FileName = "docker"
-            $psi.Arguments = "login ghcr.io -u $actor --password-stdin"
-            $psi.RedirectStandardInput = $true
-            $psi.RedirectStandardOutput = $true
-            $psi.RedirectStandardError = $true
-            $psi.UseShellExecute = $false
-            $proc = [System.Diagnostics.Process]::Start($psi)
-            $proc.StandardInput.Write($token)
-            $proc.StandardInput.Close()
-            $stdout = $proc.StandardOutput.ReadToEnd()
-            $stderr = $proc.StandardError.ReadToEnd()
-            $proc.WaitForExit()
-            if ($stdout) { Write-Host $stdout }
-            if ($stderr) { Write-Host $stderr }
-            if ($proc.ExitCode -ne 0) {
-              Write-Host "Hint: Check Settings -> Actions -> General -> Workflow permissions (Read and write), or add a GHCR_TOKEN secret (classic PAT with write:packages & read:packages)."
-              exit $proc.ExitCode
+            Write-Host "GHCR auth: actor=$actor | using GHCR_TOKEN secret=$($env:HAS_GHCR_PAT) | token length=$($token.Length)"
+            $token | docker login ghcr.io -u $actor --password-stdin
+            if ($LASTEXITCODE -ne 0) {
+              if ($env:HAS_GHCR_PAT -ne "true") {
+                Write-Host "ERROR: Repository secret GHCR_TOKEN was NOT found, so the job fell back to GITHUB_TOKEN which ghcr.io rejected."
+                Write-Host "Fix: Add repository secret GHCR_TOKEN (classic PAT with write:packages) under Settings -> Secrets and variables -> Actions."
+              } else {
+                Write-Host "ERROR: GHCR_TOKEN secret was rejected by ghcr.io. Verify the secret holds the latest working PAT with write:packages."
+              }
+              exit $LASTEXITCODE
             }
             docker push "${env:IMAGE_REPO}:${env:IMAGE_TAG}"
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
