@@ -151,9 +151,13 @@ jobs:
       - name: Login & push image to GHCR
         shell: powershell
         env:
-          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GHCR_TOKEN: ${{ secrets.GHCR_TOKEN || secrets.GITHUB_TOKEN }}
         run: |
           $ErrorActionPreference = "Stop"
+          $tmpDockerCfg = Join-Path $env:RUNNER_TEMP ("docker-ghcr-" + [guid]::NewGuid().ToString("N"))
+          New-Item -ItemType Directory -Path $tmpDockerCfg -Force | Out-Null
+          $origDockerCfg = $env:DOCKER_CONFIG
+          $env:DOCKER_CONFIG = $tmpDockerCfg
           try {
             $token = $env:GHCR_TOKEN.Trim()
             $actor = $env:GITHUB_ACTOR.Trim()
@@ -173,7 +177,10 @@ jobs:
             $proc.WaitForExit()
             if ($stdout) { Write-Host $stdout }
             if ($stderr) { Write-Host $stderr }
-            if ($proc.ExitCode -ne 0) { exit $proc.ExitCode }
+            if ($proc.ExitCode -ne 0) {
+              Write-Host "Hint: Check Settings -> Actions -> General -> Workflow permissions (Read and write), or add a GHCR_TOKEN secret (classic PAT with write:packages & read:packages)."
+              exit $proc.ExitCode
+            }
             docker push "${env:IMAGE_REPO}:${env:IMAGE_TAG}"
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             docker push "${env:IMAGE_REPO}:latest"
@@ -181,6 +188,8 @@ jobs:
           } finally {
             $ErrorActionPreference = "Continue"
             docker logout ghcr.io | Out-Null
+            $env:DOCKER_CONFIG = $origDockerCfg
+            Remove-Item -Path $tmpDockerCfg -Recurse -Force -ErrorAction SilentlyContinue
           }
 
   deploy-k8s:
